@@ -1,0 +1,16 @@
+node_modules
+.next
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+.DS_Store
+npm-debug.log*
+backend/uploads/
+backend/node_modules/
+frontend/node_modules/
+frontend/.next/
+.npmrc
+**/.npmrc
