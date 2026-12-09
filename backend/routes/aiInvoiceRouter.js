@@ -31,12 +31,64 @@ function getGeminiClient() {
   }
 }
 
-// Use only valid/current model names you want to try
-const MODEL_CANDIDATES = [
+// Fallback names, used only if Google's model list can't be read.
+// Set GEMINI_MODEL in backend/.env to force a specific model.
+const FALLBACK_MODELS = [
+  "gemini-flash-latest",
+  "gemini-flash-lite-latest",
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
-  "gemini-2.5-pro",
 ];
+
+// Rank a model name: stable flash first, then flash-lite, then pro;
+// newer versions before older; previews/experimental last.
+function rankModel(name) {
+  let score = 0;
+  if (/flash/.test(name) && !/lite/.test(name)) score += 300;
+  else if (/flash-lite/.test(name)) score += 200;
+  else if (/pro/.test(name)) score += 100;
+  if (/preview|exp/.test(name)) score -= 150;
+  const version = parseFloat((name.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || "0");
+  return score + version;
+}
+
+let cachedModels = null;
+let cachedModelsAt = 0;
+
+// Ask Google which models this API key can actually use for text generation.
+async function listUsableModels(ai) {
+  if (cachedModels && Date.now() - cachedModelsAt < 10 * 60 * 1000) {
+    return cachedModels;
+  }
+  const names = [];
+  const pager = await ai.models.list({ config: { pageSize: 100 } });
+  for await (const model of pager) {
+    const name = String(model?.name || "").replace(/^models\//, "");
+    const actions = model?.supportedActions || [];
+    if (!name.startsWith("gemini")) continue;
+    if (actions.length && !actions.includes("generateContent")) continue;
+    // skip special-purpose models (images, speech, live audio, embeddings...)
+    if (/image|tts|audio|live|embed|vision|robotics|computer-use|thinking/.test(name)) continue;
+    names.push(name);
+  }
+  names.sort((a, b) => rankModel(b) - rankModel(a));
+  cachedModels = names;
+  cachedModelsAt = Date.now();
+  console.log(`[ai] Models available to this key: ${names.slice(0, 8).join(", ") || "(none)"}`);
+  return names;
+}
+
+async function getModelCandidates(ai) {
+  const preferred = cleanEnv("GEMINI_MODEL");
+  let listed = [];
+  try {
+    listed = await listUsableModels(ai);
+  } catch (err) {
+    console.warn("[ai] Could not list Gemini models:", classifyGeminiError(err).message);
+  }
+  const all = [preferred, ...listed.slice(0, 4), ...FALLBACK_MODELS].filter(Boolean);
+  return [...new Set(all)].slice(0, 6);
+}
 
 function buildInvoicePrompt(promptText) {
   const invoiceTemplate = {
@@ -233,7 +285,10 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
     let usedModel = null;
     let fatalError = null;
 
-    for (const modelName of MODEL_CANDIDATES) {
+    const modelCandidates = await getModelCandidates(ai);
+    const failures = [];
+
+    for (const modelName of modelCandidates) {
       try {
         const result = await tryGenerateWithModel(ai, modelName, fullPrompt);
         lastText = result.text;
@@ -243,6 +298,7 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
         const classified = classifyGeminiError(err);
 
         console.warn(`Model ${modelName} failed:`, classified.message);
+        failures.push(`${modelName}: ${classified.type}`);
 
         lastError = err;
 
@@ -270,12 +326,14 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
 
     if (!lastText) {
       const classified = classifyGeminiError(lastError);
+      console.warn("[ai] All models failed:", failures.join(" | "));
 
       return res.status(502).json({
         success: false,
-        message: `AI generation failed: ${classified.message}`,
+        message: `AI generation failed: ${classified.message} (tried: ${failures.join(", ")})`,
         errorType: classified.type,
         detail: classified.message,
+        tried: failures,
       });
     }
 
