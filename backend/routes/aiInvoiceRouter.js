@@ -1,18 +1,35 @@
 import express from "express";
 import { GoogleGenAI } from "@google/genai";
-import dotenv from "dotenv";
-
-dotenv.config();
+import { cleanEnv } from "../config/env.js";
 
 const aiInvoiceRouter = express.Router();
 
-const API_KEY = process.env.GEMINI_API_KEY;
-
-if (!API_KEY) {
-  console.warn("No Gemini API key found in .env");
+function maskKey(key) {
+  if (!key) return "(none)";
+  return `${key.slice(0, 6)}...${key.slice(-4)} (${key.length} chars)`;
 }
 
-const ai = new GoogleGenAI({ apiKey: API_KEY });
+// Build the client from the current .env value (trimmed, quotes removed).
+let cachedKey = null;
+let ai = null;
+function getGeminiClient() {
+  const key = cleanEnv("GEMINI_API_KEY");
+  if (!key) return { key: "", ai: null };
+  if (key !== cachedKey) {
+    cachedKey = key;
+    ai = new GoogleGenAI({ apiKey: key });
+  }
+  return { key, ai };
+}
+
+{
+  const key = cleanEnv("GEMINI_API_KEY");
+  if (!key) {
+    console.warn("[ai] No GEMINI_API_KEY found in backend/.env");
+  } else {
+    console.log(`[ai] Using Gemini key ${maskKey(key)}`);
+  }
+}
 
 // Use only valid/current model names you want to try
 const MODEL_CANDIDATES = [
@@ -110,6 +127,18 @@ function classifyGeminiError(err) {
   const text = String(raw);
 
   if (
+    text.includes("API key not valid") ||
+    text.includes("API_KEY_INVALID") ||
+    text.includes("invalid API key")
+  ) {
+    return {
+      type: "INVALID_KEY",
+      message:
+        "Google rejected the Gemini API key (API_KEY_INVALID). Create a new key at https://aistudio.google.com/apikey, put it in backend/.env as GEMINI_API_KEY=... (no quotes, no spaces) and restart the backend.",
+    };
+  }
+
+  if (
     text.includes("reported as leaked") ||
     text.includes("PERMISSION_DENIED")
   ) {
@@ -143,12 +172,6 @@ function classifyGeminiError(err) {
     };
   }
 
-  if (text.includes("API key not valid") || text.includes("invalid API key")) {
-    return {
-      type: "INVALID_KEY",
-      message: "Gemini API key is invalid.",
-    };
-  }
 
   return {
     type: "UNKNOWN",
@@ -156,10 +179,11 @@ function classifyGeminiError(err) {
   };
 }
 
-async function tryGenerateWithModel(modelName, prompt) {
+async function tryGenerateWithModel(ai, modelName, prompt) {
   const response = await ai.models.generateContent({
     model: modelName,
     contents: prompt,
+    config: { responseMimeType: "application/json" },
   });
 
   const text = extractTextFromResponse(response);
@@ -184,10 +208,12 @@ function extractJsonObject(text) {
 
 aiInvoiceRouter.post("/generate", async (req, res) => {
   try {
-    if (!API_KEY) {
+    const { ai } = getGeminiClient();
+    if (!ai) {
       return res.status(500).json({
         success: false,
-        message: "Server configuration failed: no Gemini API key found.",
+        message:
+          "No Gemini API key configured. Add GEMINI_API_KEY=... to backend/.env and restart the backend.",
       });
     }
 
@@ -209,7 +235,7 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
 
     for (const modelName of MODEL_CANDIDATES) {
       try {
-        const result = await tryGenerateWithModel(modelName, fullPrompt);
+        const result = await tryGenerateWithModel(ai, modelName, fullPrompt);
         lastText = result.text;
         usedModel = result.modelName;
         break;
@@ -247,7 +273,7 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
 
       return res.status(502).json({
         success: false,
-        message: "AI generation failed.",
+        message: `AI generation failed: ${classified.message}`,
         errorType: classified.type,
         detail: classified.message,
       });
@@ -277,6 +303,25 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
         raw: lastText,
       });
     }
+
+    // The invoice API rejects items without a description, so make sure
+    // every AI item has one and numbers are numbers.
+    const rawItems = Array.isArray(data?.items) ? data.items : [];
+    data.items = rawItems.map((item, i) => ({
+      id: String(item?.id ?? i + 1),
+      description:
+        typeof item?.description === "string" && item.description.trim()
+          ? item.description.trim()
+          : `Item ${i + 1}`,
+      qty: Number(item?.qty) > 0 ? Number(item.qty) : 1,
+      unitPrice: Number(item?.unitPrice) >= 0 ? Number(item.unitPrice) : 0,
+    }));
+    if (!data.items.length) {
+      data.items = [{ id: "1", description: "Service", qty: 1, unitPrice: 0 }];
+    }
+    data.taxPercent = Number(data.taxPercent) || 0;
+    // Let the invoice API assign a unique number (a random AI one can collide → 409).
+    delete data.invoiceNumber;
 
     return res.status(200).json({
       success: true,

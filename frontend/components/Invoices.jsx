@@ -10,6 +10,8 @@ import { useAuth } from "@/context/AuthContext";
 import { setNavState } from "@/lib/navState";
 
 const API_BASE = "http://localhost:4000";
+const BACKEND_DOWN_MESSAGE =
+    "Cannot reach the backend at http://localhost:4000. Make sure it is running (cd backend && npm start) and check its terminal for errors.";
 
 /* ---------- helpers ---------- */
 /* ----------------- frontend-only: normalize image URLs ----------------- */
@@ -289,6 +291,8 @@ export default function InvoicesPage() {
             const res = await fetch(`${API_BASE}/api/invoices`, {
                 method: "GET",
                 headers,
+            }).catch(() => {
+                throw new Error(BACKEND_DOWN_MESSAGE);
             });
             if (res.status === 401) {
                 setError("Unauthorized. Please sign in.");
@@ -305,7 +309,7 @@ export default function InvoicesPage() {
             const mapped = raw.map(normalizeInvoiceFromServer);
             setAllInvoices(mapped);
         } catch (err) {
-            console.error("fetchInvoices error:", err);
+            console.warn("fetchInvoices error:", err?.message || err);
             setError(err?.message || "Failed to load invoices");
             // keep existing list if any
         } finally {
@@ -454,14 +458,19 @@ export default function InvoicesPage() {
             // Prefer server-side AI if available
             if (API_BASE) {
                 const token = await obtainToken();
-                const aiRes = await fetch(`${API_BASE}/api/ai/generate`, {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                    },
-                    body: JSON.stringify({ prompt: rawText }),
-                });
+                let aiRes;
+                try {
+                    aiRes = await fetch(`${API_BASE}/api/ai/generate`, {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                        },
+                        body: JSON.stringify({ prompt: rawText }),
+                    });
+                } catch {
+                    throw new Error(BACKEND_DOWN_MESSAGE);
+                }
 
                 const bodyText = await aiRes.text().catch(() => null);
 
@@ -517,7 +526,10 @@ export default function InvoicesPage() {
                             "Content-Type": "application/json",
                             Authorization: `Bearer ${tokenForCreate}`,
                         },
-                        body: JSON.stringify(aiInvoice.data),
+                        // aiInvoice is already the invoice object (aiJson.data)
+                        body: JSON.stringify(aiInvoice),
+                    }).catch(() => {
+                        throw new Error(BACKEND_DOWN_MESSAGE);
                     });
 
                     if (!createRes.ok) {
@@ -530,8 +542,7 @@ export default function InvoicesPage() {
                             (errJson && (errJson.message || errJson.detail)) ||
                             errText ||
                             `Create failed (${createRes.status})`;
-                        console.error(errMsg);
-                        return;
+                        throw new Error(`Could not save the AI invoice: ${errMsg}`);
                     }
 
                     const createJson = await createRes.json().catch(() => null);

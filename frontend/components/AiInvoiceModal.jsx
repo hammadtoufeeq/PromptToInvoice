@@ -36,7 +36,8 @@ const AiInvoiceModal = ({ open, onClose, onGenerate, initialText = "" }) => {
         await maybePromise;
       }
     } catch (err) {
-      console.error("onGenerate handler failed:", err);
+      // Shown in the modal; console.warn avoids the Next.js dev error overlay.
+      console.warn("onGenerate handler failed:", err?.message || err);
       const msg =
         err &&
         (err.message ||
